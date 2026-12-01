@@ -10,6 +10,11 @@ the dry sound.
 - **Three modes**: **Classic** (a sine LFO, every voice around the same delay), **Ensemble**
   (subtle and wide: a triangle LFO with a faster shimmer on top and a darker wet sound) and
   **Lush** (each voice at a longer delay than the one before, for a thick sound).
+- **Eight factory presets** in the header's Preset menu, across all three modes: Subtle
+  Doubler, Clean 80s Guitar, String Ensemble, Wide Vocal, Lush Pad, Tempo Swirl, Bass Chorus
+  and Seasick Vibrato. A preset sets every knob except Output, goes through the host so it can
+  be undone, and the menu reads "Custom" once a knob moves
+  ([ADR 0011](docs/adr/0011-factory-presets.md)).
 - **1 to 4 voices**, spread evenly through the LFO's cycle. Changing the count fades voices in
   and out instead of clicking.
 - **Rate** from 0.02 to 10 Hz, or **synced** to the host's tempo from 8 bars to 1/32
@@ -115,7 +120,9 @@ right channel, Lush's staggered delays, that nothing produces NaNs or denormals 
 settings or from NaN and infinite input and the tail decays to silence, that it stays stable
 and bounded at maximum positive and negative feedback, the synced rates and the phase locked to
 the song position, that width 0 makes the wet signal mono, mono input, that changing the voice
-count doesn't click, the low cut, and that processing never allocates.
+count doesn't click, the low cut, that processing never allocates, and that every factory
+preset names real parameters within their ranges, stays free of NaNs and is recognised by the
+menu until a knob moves.
 
 ## Releases
 
