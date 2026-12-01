@@ -179,7 +179,7 @@ impl DivisionParam {
 
 #[derive(Params)]
 pub struct ChorusParams {
-    /// Whether the editor shows every control or only the main ones (ADR 0012). Saved with
+    /// Whether the editor shows every control or only the main ones (ADR 0013). Saved with
     /// the session but not a parameter: it changes nothing in the sound.
     #[persist = "advanced_view"]
     pub advanced_view: Arc<AtomicBool>,

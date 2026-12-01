@@ -12,7 +12,7 @@ the dry sound.
   Feedback, Low cut and Output. Hidden controls keep working, and the simple view names any
   that are changed (click the orange line to open the advanced view), so nothing shapes the
   sound out of sight. The view is saved with the session
-  ([ADR 0012](docs/adr/0012-simple-and-advanced-views.md)).
+  ([ADR 0013](docs/adr/0013-simple-and-advanced-views.md)).
 
 <img src="docs/screenshots/simple-with-hidden-settings.png" alt="Open Chorus's simple view with the Tempo Swirl preset: three voices in Lush mode synced to 2 bars, and an orange line reading Also set in Advanced: Sync, Feedback, Low cut" width="760">
 
@@ -116,6 +116,36 @@ cargo xtask bundle chorus --release
 
 It writes the installer to `target/installer/`.
 
+### Installing on macOS with the installer
+
+Download `open-chorus-<version>-macos.pkg` from the
+[latest release](https://github.com/hamelatoire-plugins/open-chorus/releases/latest) and open it.
+Choose **Customize** to untick formats. The plugin (universal: Apple Silicon and Intel) goes to
+`/Library/Audio/Plug-Ins/VST3`, `.../CLAP` and `.../Components` (the Audio Unit),
+so the installer asks for an administrator password. Open a newer one to update.
+
+The package isn't signed or notarized yet, so macOS refuses to open it at first:
+
+- **macOS 15 Sequoia and later:** click **Done**, open **System Settings → Privacy & Security**,
+  scroll down to the message about the package and click **Open Anyway**, then confirm with your
+  password.
+- **macOS 14 and earlier:** Control-click (or right-click) the package in Finder, choose
+  **Open**, then **Open** again in the dialog.
+
+Plugins installed by the package aren't quarantined, so they load without the `xattr` step the
+zip needs. If you copied the plugin to `~/Library/Audio/Plug-Ins` before, delete that copy so
+your host doesn't list it twice. macOS has no uninstaller for packages: to remove the plugin,
+delete its bundles from the folders above, then forget its receipts:
+
+```sh
+pkgutil --pkgs | grep com.hamelatoire.open-chorus
+sudo pkgutil --forget com.hamelatoire.open-chorus.vst3   # and .clap, .au
+```
+
+To build the package yourself on a Mac, bundle the plugin and the Audio Unit as above, then run
+`./installer/macos/build.sh`. It writes the package to `target/installer/`. See
+[ADR 0012](docs/adr/0012-macos-installer-with-pkgbuild.md).
+
 ## Tests
 
 ```sh
@@ -147,8 +177,8 @@ label to the pull request before merging it:
 | `release:major` | 0.1.4 → 1.0.0   |
 
 A merge without one of these labels publishes nothing. The release has the VST3 and CLAP
-bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, and the Windows
-installer. To publish a specific version, push a tag such as `v0.2.0`. See
+bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, and the Windows and macOS
+installers. To publish a specific version, push a tag such as `v0.2.0`. See
 [ADR 0008](docs/adr/0008-release-label-on-the-pull-request.md).
 
 After a release, run `/update-website` in Claude Code. The skill in
