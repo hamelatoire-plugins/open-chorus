@@ -179,6 +179,10 @@ impl DivisionParam {
 
 #[derive(Params)]
 pub struct ChorusParams {
+    /// Whether the editor shows every control or only the main ones (ADR 0012). Saved with
+    /// the session but not a parameter: it changes nothing in the sound.
+    #[persist = "advanced_view"]
+    pub advanced_view: Arc<AtomicBool>,
     #[id = "mode"]
     pub mode: EnumParam<ModeParam>,
     #[id = "voices"]
@@ -253,6 +257,7 @@ fn percent(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for ChorusParams {
     fn default() -> Self {
         Self {
+            advanced_view: Arc::new(AtomicBool::new(false)),
             mode: EnumParam::new("Mode", ModeParam::Classic),
             voices: IntParam::new("Voices", 2, IntRange::Linear { min: 1, max: MAX_VOICES as i32 }),
             sync: BoolParam::new("Sync", false),
@@ -291,6 +296,27 @@ impl Default for ChorusParams {
 }
 
 impl ChorusParams {
+    /// The names of the controls only the advanced view shows that are away from their
+    /// defaults, so the simple view can say that something it hides is shaping the sound.
+    /// The simple view's Rate knob turns into the note length while Sync is on, so the note
+    /// length is never hidden, and the Hz rate does nothing then.
+    pub fn hidden_changes(&self) -> Vec<&'static str> {
+        fn changed<P: Param>(param: &P) -> bool {
+            param.unmodulated_normalized_value() != param.default_normalized_value()
+        }
+        [
+            ("Sync", changed(&self.sync)),
+            ("Spread", changed(&self.spread)),
+            ("Delay", changed(&self.delay)),
+            ("Feedback", changed(&self.feedback)),
+            ("Low cut", changed(&self.low_cut)),
+            ("Output", changed(&self.output)),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+
     pub fn lfo_rate(&self) -> Rate {
         if self.sync.value() {
             Rate::Sync(self.division.value().division())
@@ -518,6 +544,31 @@ mod tests {
     fn set_plain<P: Param>(param: &P, plain: P::Plain) {
         let ptr = param.as_ptr();
         unsafe { ptr._internal_set_normalized_value(param.preview_normalized(plain)) };
+    }
+
+    #[test]
+    fn simple_view_flags_hidden_controls_that_shape_the_sound() {
+        let params = ChorusParams::default();
+        assert!(params.hidden_changes().is_empty());
+        set_plain(&params.feedback, 0.3);
+        set_plain(&params.sync, true);
+        assert_eq!(params.hidden_changes(), ["Sync", "Feedback"]);
+        // Controls the simple view shows don't count, the synced note length included.
+        set_plain(&params.depth, 5.0);
+        set_plain(&params.mix, 0.8);
+        set_plain(&params.division, DivisionParam::Quarter);
+        assert_eq!(params.hidden_changes().len(), 2);
+    }
+
+    #[test]
+    fn the_view_is_saved_with_the_session() {
+        let params = ChorusParams::default();
+        params.advanced_view.store(true, Ordering::Relaxed);
+        let saved = params.serialize_fields();
+        let loaded = ChorusParams::default();
+        assert!(!loaded.advanced_view.load(Ordering::Relaxed));
+        loaded.deserialize_fields(&saved);
+        assert!(loaded.advanced_view.load(Ordering::Relaxed));
     }
 
     #[test]

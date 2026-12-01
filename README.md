@@ -5,12 +5,23 @@ A stereo chorus in VST3 and CLAP formats (plus Audio Unit on macOS), written in 
 the signal, each swept by an LFO, locked to your song's tempo if you like, blended back with
 the dry sound.
 
-<img src="docs/screenshots/plugin.png" alt="Open Chorus in Classic mode with two voices: the delay of each voice over time as cyan and purple waves, the LFO's sine with a dot for each voice, input and output meters with a dry/wet bar, and the modulation, delay and output knobs" width="760">
+<img src="docs/screenshots/plugin.png" alt="Open Chorus's simple view in Classic mode with two voices: the delay of each voice over time as cyan and purple waves, the LFO's sine with a dot for each voice, input and output meters with a dry/wet bar, and one row of knobs: rate, depth, voices, width and mix" width="760">
+
+- **Simple and advanced views.** The simple view shows Rate, Depth, Voices, Width and Mix,
+  with the mode and preset in the header. The advanced view adds tempo sync, Spread, Delay,
+  Feedback, Low cut and Output. Hidden controls keep working, and the simple view names any
+  that are changed (click the orange line to open the advanced view), so nothing shapes the
+  sound out of sight. The view is saved with the session
+  ([ADR 0012](docs/adr/0012-simple-and-advanced-views.md)).
+
+<img src="docs/screenshots/simple-with-hidden-settings.png" alt="Open Chorus's simple view with the Tempo Swirl preset: three voices in Lush mode synced to 2 bars, and an orange line reading Also set in Advanced: Sync, Feedback, Low cut" width="760">
+
+<img src="docs/screenshots/advanced.png" alt="Open Chorus's advanced view: the modulation knobs with spread and the Hz/Sync switch, the delay, feedback and low cut knobs, and the width, mix and output knobs" width="760">
 
 - **Three modes**: **Classic** (a sine LFO, every voice around the same delay), **Ensemble**
   (subtle and wide: a triangle LFO with a faster shimmer on top and a darker wet sound) and
   **Lush** (each voice at a longer delay than the one before, for a thick sound).
-- **Eight factory presets** in the header's Preset menu, across all three modes: Subtle
+- **Eight factory presets** in the header's Preset menu, in both views, across all three modes: Subtle
   Doubler, Clean 80s Guitar, String Ensemble, Wide Vocal, Lush Pad, Tempo Swirl, Bass Chorus
   and Seasick Vibrato. A preset sets every knob except Output, goes through the host so it can
   be undone, and the menu reads "Custom" once a knob moves
