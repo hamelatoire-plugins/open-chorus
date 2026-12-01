@@ -7,6 +7,7 @@ pub mod chorus;
 pub mod delay;
 mod editor;
 pub mod lfo;
+pub mod presets;
 
 use chorus::{
     BlockSettings, Chorus, Mode, SampleSettings, LOW_CUT_OFF_HZ, MAX_CHANNELS, MAX_DELAY_MS, MAX_DEPTH_MS,
@@ -501,6 +502,90 @@ mod tests {
         assert_eq!(block.spread, 0.25);
         assert_eq!(params.feedback.value(), 0.0);
         assert_eq!(params.output.value(), 0.0);
+    }
+
+    /// Sets every parameter a preset gives a value straight, as a host loading it would.
+    fn load_preset(params: &ChorusParams, preset: &presets::Preset) {
+        for (id, ptr, _) in params.param_map() {
+            unsafe {
+                if let Some(t) = preset.target(&id, ptr) {
+                    ptr._internal_set_normalized_value(t);
+                }
+            }
+        }
+    }
+
+    fn set_plain<P: Param>(param: &P, plain: P::Plain) {
+        let ptr = param.as_ptr();
+        unsafe { ptr._internal_set_normalized_value(param.preview_normalized(plain)) };
+    }
+
+    #[test]
+    fn nan_free_through_every_preset() {
+        for preset in &presets::PRESETS {
+            let params = ChorusParams::default();
+            load_preset(&params, preset);
+            let s = SampleSettings {
+                delay_ms: params.delay.value(),
+                depth_ms: params.depth.value(),
+                feedback: params.feedback.value(),
+                low_cut_hz: params.low_cut.value(),
+                width: params.width.value(),
+                mix: params.mix.value(),
+                output_gain: util::db_to_gain(params.output.value()),
+            };
+            let mut engine = Chorus::new(48_000.0);
+            let transport = lfo::Transport { playing: true, tempo: Some(120.0), pos_beats: Some(0.0) };
+            engine.set_block(&params.block_settings(), &transport);
+            let mut state = 1u32;
+            let mut heard = false;
+            for i in 0..96_000 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let x = if i < 48_000 { (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5 } else { 0.0 };
+                let mut y = [0.0; 2];
+                engine.process(&s, &[x, -x], &mut y);
+                for v in y {
+                    assert!(v.is_finite() && (v == 0.0 || v.abs() >= f32::MIN_POSITIVE), "{}: {v:e} at {i}", preset.name);
+                    heard |= v != 0.0;
+                }
+            }
+            assert!(heard, "{}", preset.name);
+        }
+    }
+
+    #[test]
+    fn presets_name_real_parameters_in_range() {
+        let params = ChorusParams::default();
+        let map = params.param_map();
+        let names: Vec<_> = presets::PRESETS.iter().map(|p| p.name).collect();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(names.len(), unique.len(), "{names:?}");
+        for preset in &presets::PRESETS {
+            for &(id, plain) in preset.values {
+                assert!(!presets::KEPT.contains(&id), "{}: sets kept parameter {id}", preset.name);
+                let (_, ptr, _) =
+                    map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{}: no parameter {id}", preset.name));
+                let back = unsafe { ptr.preview_plain(ptr.preview_normalized(plain)) };
+                assert!((back - plain).abs() <= plain.abs() * 1e-3 + 1e-3, "{}: {id} = {plain} comes back as {back}", preset.name);
+            }
+        }
+    }
+
+    #[test]
+    fn an_applied_preset_is_recognised_until_a_knob_moves() {
+        let params = ChorusParams::default();
+        assert!(presets::current(&params).is_none());
+        for preset in &presets::PRESETS {
+            load_preset(&params, preset);
+            assert_eq!(presets::current(&params).map(|p| p.name), Some(preset.name));
+            // The output level doesn't count.
+            set_plain(&params.output, -6.0);
+            assert_eq!(presets::current(&params).map(|p| p.name), Some(preset.name));
+        }
+        set_plain(&params.depth, 9.5);
+        assert!(presets::current(&params).is_none());
     }
 
     #[test]
