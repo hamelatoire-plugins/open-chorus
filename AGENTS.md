@@ -18,6 +18,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - `src/lfo.rs`: the shapes, the synced note lengths, and the phase locked to the song position (ADR 0005).
 - `src/chorus.rs`: the engine: voice delays (ADR 0004), the modes (ADR 0006), voice fades and spacing, feedback, width, mix and output gain.
 - `src/presets.rs`: the factory presets and the menu's matching (ADR 0011). A preset sets every parameter but Output; add new ones at the end.
+- `src/user_presets.rs`: user presets as JSON files in the Documents folder (ADR 0014). It is copied unchanged from Open Lo-fi (its ADR 0016); a fix goes to every plugin, so don't edit it here.
 - `src/lib.rs`: parameters, the host transport and what the editor reads. `src/editor.rs`: the window, with its simple and advanced views (ADR 0013). A new control goes in one view or the other; an advanced-only one also goes in `ChorusParams::hidden_changes`.
 
 ## Rules the code depends on
@@ -25,7 +26,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - **Real-time safe `process`:** allocate nothing in `process` and never lock on the audio thread. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
 - **Mix 0 is bit-transparent and there's no latency:** the dry path is never delayed or filtered (`mix_zero_is_bit_transparent`, ADR 0004).
 - **No NaNs or denormals out:** non-finite input is treated as silence, states and the feedback path are flushed, and feedback is capped at ±70% (`no_nans_or_denormals_at_extreme_settings`, `stable_at_max_feedback`).
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the enum variant `#[id]`s, the `advanced_view` persist key (ADR 0013), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0010), the installer's `AppId` (ADR 0009) and the macOS package identifiers (ADR 0012). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the enum variant `#[id]`s, the `advanced_view` persist key (ADR 0013), the `user-preset` persist key (ADR 0014), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0010), the installer's `AppId` (ADR 0009) and the macOS package identifiers (ADR 0012). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests

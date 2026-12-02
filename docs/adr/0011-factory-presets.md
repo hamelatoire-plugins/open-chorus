@@ -21,3 +21,4 @@ A blank chorus asks a lot of someone who just wants a doubled guitar or a wide p
 - A preset names parameters by `#[id]`, so a renamed ID breaks it; `presets_name_real_parameters_in_range` catches that, along with values out of range and duplicate names.
 - Applying a preset is one undo step per parameter in hosts that don't group gestures.
 - New presets go at the end of `PRESETS`; their order is the menu's order.
+- User presets (ADR 0014) share the menu. They're saved as files, not in `PRESETS`, and follow the same rules: they set every parameter but Output, and they go through the host.
