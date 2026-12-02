@@ -26,6 +26,10 @@ the dry sound.
   and Seasick Vibrato. A preset sets every knob except Output, goes through the host so it can
   be undone, and the menu reads "Custom" once a knob moves
   ([ADR 0011](docs/adr/0011-factory-presets.md)).
+- **User presets** in the same menu: save the current settings under a name, load them later and
+  delete them. Each is a JSON file in `Documents\Hamelatoire\Open Chorus\Presets` (on macOS,
+  `~/Library/Audio/Presets/Hamelatoire/Open Chorus/Presets`), so it can be copied or shared. The
+  Folder button opens that folder ([ADR 0014](docs/adr/0014-user-presets.md)).
 - **1 to 4 voices**, spread evenly through the LFO's cycle. Changing the count fades voices in
   and out instead of clicking.
 - **Rate** from 0.02 to 10 Hz, or **synced** to the host's tempo from 8 bars to 1/32
@@ -163,7 +167,9 @@ and bounded at maximum positive and negative feedback, the synced rates and the 
 the song position, that width 0 makes the wet signal mono, mono input, that changing the voice
 count doesn't click, the low cut, that processing never allocates, and that every factory
 preset names real parameters within their ranges, stays free of NaNs and is recognised by the
-menu until a knob moves.
+menu until a knob moves. The user preset tests check that a saved preset loads back to the same
+values, that unknown and missing parameters are handled, that bad files are skipped, and that
+names are made safe for file names.
 
 ## Releases
 

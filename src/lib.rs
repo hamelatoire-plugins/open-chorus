@@ -1,13 +1,14 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub mod chorus;
 pub mod delay;
 mod editor;
 pub mod lfo;
 pub mod presets;
+pub mod user_presets;
 
 use chorus::{
     BlockSettings, Chorus, Mode, SampleSettings, LOW_CUT_OFF_HZ, MAX_CHANNELS, MAX_DELAY_MS, MAX_DEPTH_MS,
@@ -183,6 +184,10 @@ pub struct ChorusParams {
     /// the session but not a parameter: it changes nothing in the sound.
     #[persist = "advanced_view"]
     pub advanced_view: Arc<AtomicBool>,
+    /// The name of the user preset the editor last loaded or saved, or empty for none. Saved
+    /// with the session, not a parameter (ADR 0016).
+    #[persist = "user-preset"]
+    pub user_preset: Arc<RwLock<String>>,
     #[id = "mode"]
     pub mode: EnumParam<ModeParam>,
     #[id = "voices"]
@@ -258,6 +263,7 @@ impl Default for ChorusParams {
     fn default() -> Self {
         Self {
             advanced_view: Arc::new(AtomicBool::new(false)),
+            user_preset: Arc::new(RwLock::new(String::new())),
             mode: EnumParam::new("Mode", ModeParam::Classic),
             voices: IntParam::new("Voices", 2, IntRange::Linear { min: 1, max: MAX_VOICES as i32 }),
             sync: BoolParam::new("Sync", false),
