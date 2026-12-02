@@ -166,7 +166,11 @@ impl NiceEguiApp for ChorusEditor {
                     motion_view(ui, motion_rect, params, shared, history);
                     lfo_view(ui, lfo_rect, params, shared, history.back());
                     level_meters(ui, meters_rect, meters, shared, params);
-                    controls(ui, setter, bottom, params, shared);
+                    if params.advanced_view.load(Ordering::Relaxed) {
+                        controls(ui, setter, bottom, params, shared);
+                    } else {
+                        simple_controls(ui, setter, bottom, params, shared);
+                    }
                 });
             });
     }
@@ -181,6 +185,16 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
 fn top_bar(ui: &mut egui::Ui, gui: &GuiContext, setter: &ParamSetter, params: &ChorusParams, shared: &Shared) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("OPEN CHORUS").size(17.0).strong().color(Color32::from_gray(225)));
+        ui.add_space(20.0);
+        let advanced = params.advanced_view.load(Ordering::Relaxed);
+        for (text, value, hover) in [
+            ("SIMPLE", false, "The main controls only. The hidden ones keep working as set"),
+            ("ADVANCED", true, "Every control: tempo sync, spread, delay, feedback, low cut and output"),
+        ] {
+            if ui.add_sized([84.0, 22.0], egui::Button::selectable(advanced == value, text)).on_hover_text(hover).clicked() {
+                params.advanced_view.store(value, Ordering::Relaxed);
+            }
+        }
         ui.add_space(20.0);
         let mode = params.mode.value();
         for (m, text, hover) in [
@@ -441,6 +455,49 @@ fn controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &Chorus
     knob(ui, setter, &params.mix, "MIX", "The chorused sound against the dry one. 0% is the dry signal untouched", true, 0.0, knob_area(out_rect, 1));
     let zero = params.output.preview_normalized(0.0);
     knob(ui, setter, &params.output, "OUTPUT", "The level after the mix", true, zero, knob_area(out_rect, 2));
+}
+
+/// The simple view's knobs, and a note on what the advanced view adds, in orange when a
+/// control it hides is shaping the sound.
+fn simple_controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &ChorusParams, shared: &Shared) {
+    let gap = 10.0;
+    // The same knob spacing as the advanced view, so knobs don't jump when switching.
+    let cell = (rect.width() - 2.0 * gap) / 12.0;
+    let mod_rect = Rect::from_min_max(rect.min, Pos2::new(rect.left() + 3.0 * cell, rect.bottom()));
+    let out_rect = Rect::from_min_max(Pos2::new(mod_rect.right() + gap, rect.top()), Pos2::new(mod_rect.right() + gap + 2.0 * cell, rect.bottom()));
+    let note_rect = Rect::from_min_max(Pos2::new(out_rect.right() + gap, rect.top()), rect.max);
+    let knob_area = |r: Rect, i: usize| Rect::from_min_size(Pos2::new(r.left() + cell * i as f32, r.top() + 30.0), Vec2::new(cell, 84.0));
+
+    for (r, title) in [(mod_rect, "MODULATION"), (out_rect, "OUTPUT"), (note_rect, "ADVANCED")] {
+        ui.painter().rect_filled(r, 6.0, PANEL);
+        ui.painter().text(r.left_top() + Vec2::new(12.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), LABEL);
+    }
+    let stereo = shared.channels.load(Ordering::Relaxed) > 1;
+
+    if params.sync.value() {
+        knob(ui, setter, &params.division, "RATE", "The LFO's cycle as a note length at the host's tempo. A bar is four beats", true, 0.0, knob_area(mod_rect, 0));
+    } else {
+        knob(ui, setter, &params.rate, "RATE", "The LFO's speed in cycles per second", true, 0.0, knob_area(mod_rect, 0));
+    }
+    knob(ui, setter, &params.depth, "DEPTH", "How far the LFO sweeps each voice's delay, in ms. 0 is a plain delayed copy", true, 0.0, knob_area(mod_rect, 1));
+    knob(ui, setter, &params.voices, "VOICES", "How many delayed copies, spread evenly through the LFO's cycle", true, 0.0, knob_area(mod_rect, 2));
+    let unity = params.width.preview_normalized(1.0);
+    knob(ui, setter, &params.width, "WIDTH", "The chorused sound's stereo width. 0% is mono, 200% twice as wide", stereo, unity, knob_area(out_rect, 0));
+    knob(ui, setter, &params.mix, "MIX", "The chorused sound against the dry one. 0% is the dry signal untouched", true, 0.0, knob_area(out_rect, 1));
+
+    let area = Rect::from_min_max(note_rect.min + Vec2::new(12.0, 34.0), note_rect.max - Vec2::new(12.0, 12.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing = Vec2::new(4.0, 8.0);
+    ui.label(RichText::new("Tempo sync, spread, delay, feedback, low cut and output are in the advanced view.").color(DIM));
+    let hidden = params.hidden_changes();
+    if !hidden.is_empty() {
+        let text = format!("Also set in Advanced: {}", hidden.join(", "));
+        let label = egui::Label::new(RichText::new(text).color(NEGATIVE)).truncate().sense(Sense::click());
+        if ui.add(label).on_hover_text("These controls are hidden here but still shape the sound. Click to show them").clicked() {
+            params.advanced_view.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// A knob with its name and value under it. Drag up and down to turn it (hold Shift for fine
