@@ -1,8 +1,10 @@
+use crate::accessibility::{key_step, param_step};
 use crate::chorus::{voice_delay_ms, MAX_VOICES};
 use crate::lfo::shape_value;
 use crate::presets::{current, KEPT, PRESETS};
 use crate::user_presets::{Factory, PresetMenu};
-use crate::{ChorusParams, ModeParam, OpenChorus, Shared, FLOOR_DB};
+use crate::update_check::{self, Notice, Updates};
+use crate::{CharacterParam, ChorusParams, ModeParam, OpenChorus, Shared, FLOOR_DB};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape as Path, Stroke, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
 use nice_plug_egui::{
@@ -26,7 +28,11 @@ const ACCENT: Color32 = Color32::from_rgb(110, 200, 220);
 const NEGATIVE: Color32 = Color32::from_rgb(240, 160, 70);
 const LEVEL: Color32 = Color32::from_rgb(90, 200, 130);
 const HOT: Color32 = Color32::from_rgb(235, 80, 70);
-const DIM: Color32 = Color32::from_gray(80);
+/// Secondary text: the smallest grey with 4.5:1 contrast on every panel (ADR 0019).
+const DIM: Color32 = Color32::from_gray(136);
+/// A control that does nothing in this layout (Spread and Width on a mono track). Inactive
+/// controls are exempt from the contrast minimum, and they should read as off.
+const DISABLED: Color32 = Color32::from_gray(80);
 /// One colour per voice.
 const VOICE: [Color32; MAX_VOICES] = [
     Color32::from_rgb(110, 200, 220),
@@ -37,6 +43,9 @@ const VOICE: [Color32; MAX_VOICES] = [
 
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(1000.0, 620.0);
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(960.0, 580.0);
+
+/// The bottom row's grid, in knob cells: Modulation 6, Delay 4 and Output 3 in the advanced view.
+const CELLS: f32 = 13.0;
 
 const METER_MIN: f32 = -60.0;
 const METER_MAX: f32 = 6.0;
@@ -62,6 +71,7 @@ pub fn create(editor_state: Arc<EguiEditorState>, params: Arc<ChorusParams>, sha
             gui: None,
             meters: Meters::default(),
             history: VecDeque::with_capacity(HISTORY),
+            updates: Updates::new(),
         },
     )
 }
@@ -115,8 +125,10 @@ pub struct ChorusEditor {
     meters: Meters,
     /// The newest snapshot is at the back.
     history: VecDeque<Snapshot>,
-    /// The preset menu, with the user presets (ADR 0016).
+    /// The preset menu, with the user presets (ADR 0014).
     presets: PresetMenu,
+    /// The opt-in update notice (ADR 0016).
+    updates: Updates,
 }
 
 impl NiceEguiApp for ChorusEditor {
@@ -133,6 +145,8 @@ impl NiceEguiApp for ChorusEditor {
         ctx.set_global_style(style);
         self.gui = Some(gui);
         self.presets.refresh();
+        // Only does anything if the user has turned the update check on (ADR 0016).
+        self.updates.start();
         Ok(())
     }
 
@@ -159,7 +173,7 @@ impl NiceEguiApp for ChorusEditor {
             .min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height))
             .show(ui, |ui| {
                 egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
-                    top_bar(ui, gui, setter, params, shared, &mut self.presets);
+                    top_bar(ui, gui, setter, params, &mut self.presets, &mut self.updates);
                     ui.add_space(6.0);
 
                     let full = ui.available_rect_before_wrap();
@@ -198,22 +212,23 @@ fn top_bar(
     gui: &GuiContext,
     setter: &ParamSetter,
     params: &ChorusParams,
-    shared: &Shared,
     presets: &mut PresetMenu,
+    updates: &mut Updates,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("OPEN CHORUS").size(17.0).strong().color(Color32::from_gray(225)));
-        ui.add_space(20.0);
+        // The title is the update menu (ADR 0016), so the header keeps its width.
+        update_menu(ui, updates);
+        ui.add_space(4.0);
         let advanced = params.advanced_view.load(Ordering::Relaxed);
         for (text, value, hover) in [
             ("SIMPLE", false, "The main controls only. The hidden ones keep working as set"),
             ("ADVANCED", true, "Every control: tempo sync, spread, delay, feedback, low cut and output"),
         ] {
-            if ui.add_sized([84.0, 22.0], egui::Button::selectable(advanced == value, text)).on_hover_text(hover).clicked() {
+            if ui.add_sized([70.0, 22.0], egui::Button::selectable(advanced == value, text)).on_hover_text(hover).clicked() {
                 params.advanced_view.store(value, Ordering::Relaxed);
             }
         }
-        ui.add_space(20.0);
+        ui.add_space(4.0);
         let mode = params.mode.value();
         for (m, text, hover) in [
             (ModeParam::Classic, "CLASSIC", "A sine LFO with every voice around the same delay"),
@@ -221,7 +236,7 @@ fn top_bar(
             (ModeParam::Lush, "LUSH", "Thick: each voice sits at a longer delay than the one before"),
         ] {
             if ui
-                .add_sized([92.0, 22.0], egui::Button::selectable(mode == m, text).wrap_mode(egui::TextWrapMode::Extend))
+                .add_sized([72.0, 22.0], egui::Button::selectable(mode == m, text).wrap_mode(egui::TextWrapMode::Extend))
                 .on_hover_text(hover)
                 .clicked()
                 && mode != m
@@ -229,20 +244,77 @@ fn top_bar(
                 set(setter, &params.mode, m);
             }
         }
-        ui.add_space(20.0);
-        ui.label(RichText::new("PRESET").color(LABEL));
+        ui.add_space(4.0);
+        // No "PRESET" label, so the menu and its buttons fit at the minimum width.
         let factory: Vec<Factory> = PRESETS.iter().map(|p| Factory { name: p.name, description: p.description }).collect();
         let selected = current(params).and_then(|c| PRESETS.iter().position(|p| p.name == c.name));
         if let Some(preset) = presets.ui(ui, params, gui, &factory, selected).and_then(|i| PRESETS.get(i)) {
             preset.apply(params, gui);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tempo = shared.tempo.load(Ordering::Relaxed);
-            let playing = shared.playing.load(Ordering::Relaxed);
-            let text = if tempo > 0.0 { format!("{tempo:.1} BPM") } else { "no host tempo (120 BPM)".to_owned() };
-            ui.label(RichText::new(text).color(if playing { ACCENT } else { LABEL }));
-        });
     });
+}
+
+/// The header's title, which opens the update menu (ADR 0016): the notice when a newer release
+/// is out, and the opt-in setting. The text says exactly what is sent. Nothing is downloaded or
+/// installed.
+fn update_menu(ui: &mut egui::Ui, updates: &mut Updates) {
+    let notice: Option<Notice> = updates.visible();
+    // A new release lights the title, so the notice can't be missed or mistaken for the idle menu.
+    let label = match &notice {
+        Some(_) => RichText::new("OPEN CHORUS  NEW").size(17.0).strong().color(NEGATIVE),
+        None => RichText::new("OPEN CHORUS").size(17.0).strong().color(Color32::from_gray(225)),
+    };
+    let hover = match &notice {
+        Some(n) => format!("{} is out. Version, updates and the update check", n.tag),
+        None => format!("Version {}, and the update check", update_check::CURRENT),
+    };
+    egui::ComboBox::from_id_salt("update-menu").selected_text(label).show_ui(ui, |ui| {
+        ui.set_min_width(260.0);
+        ui.label(RichText::new(format!("Open Chorus {}", update_check::CURRENT)).color(LABEL));
+        if let Some(n) = &notice {
+            ui.label(format!("{} is out.", n.tag));
+            if ui.button("Open release page").clicked() {
+                update_check::open_release_page(&n.url);
+            }
+            if ui.button("Skip this version").clicked() {
+                updates.skip(&n.tag);
+            }
+            if ui.button("Dismiss").clicked() {
+                updates.dismiss();
+            }
+        }
+        ui.separator();
+        let mut on = updates.state.enabled;
+        if ui.checkbox(&mut on, "Check for updates").changed() {
+            updates.set_enabled(on);
+        }
+        ui.label(
+            RichText::new("Off by default. When on, at most once a day, it asks GitHub for the latest release. Sent: your IP address and this plugin's version. Nothing is downloaded or installed.")
+                .small(),
+        );
+    })
+    .response
+    .on_hover_text(hover);
+}
+
+/// The two characters (ADR 0020), as two stacked buttons in `area`.
+fn character_buttons(ui: &mut egui::Ui, setter: &ParamSetter, params: &ChorusParams, area: Rect) {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    child.spacing_mut().item_spacing = Vec2::new(4.0, 8.0);
+    let w = area.width();
+    let character = params.character.value();
+    for (c, text, hover) in [
+        (CharacterParam::Clean, "CLEAN", "A clean, interpolated delay line: every harmonic, and the stereo as set"),
+        (
+            CharacterParam::BucketBrigade,
+            "BBD",
+            "Bucket brigade, like an analogue chorus pedal: a darker top, a steeper low cut, and the left and right voices a little apart",
+        ),
+    ] {
+        if child.add_sized([w, 24.0], egui::Button::selectable(character == c, text)).on_hover_text(hover).clicked() && character != c {
+            set(setter, &params.character, c);
+        }
+    }
 }
 
 /// The range of delays the trace shows, in ms, and its grid step: from a little under the
@@ -327,7 +399,13 @@ fn motion_view(ui: &mut egui::Ui, rect: Rect, params: &ChorusParams, shared: &Sh
     painter.text(
         rect.right_top() + Vec2::new(-12.0, 8.0),
         Align2::RIGHT_TOP,
-        format!("{}  {} voice{}", params.mode, params.voices.value(), if params.voices.value() == 1 { "" } else { "s" }),
+        format!(
+            "{}  {}  {} voice{}",
+            params.mode,
+            params.character,
+            params.voices.value(),
+            if params.voices.value() == 1 { "" } else { "s" }
+        ),
         FontId::proportional(12.0),
         TEXT,
     );
@@ -369,6 +447,12 @@ fn lfo_view(ui: &mut egui::Ui, rect: Rect, params: &ChorusParams, shared: &Share
     }
 
     painter.text(rect.left_top() + Vec2::new(12.0, 8.0), Align2::LEFT_TOP, "LFO", FontId::proportional(12.0), LABEL);
+    // The host's tempo, lit while the transport plays (moved here from the header to make room
+    // for the update menu, ADR 0016).
+    let tempo = shared.tempo.load(Ordering::Relaxed);
+    let playing = shared.playing.load(Ordering::Relaxed);
+    let text = if tempo > 0.0 { format!("{tempo:.1} BPM") } else { "no host tempo".to_owned() };
+    painter.text(rect.left_top() + Vec2::new(46.0, 8.0), Align2::LEFT_TOP, text, FontId::proportional(12.0), if playing { ACCENT } else { DIM });
     let rate = if params.sync.value() { params.division.to_string() } else { params.rate.to_string() };
     painter.text(rect.right_top() + Vec2::new(-12.0, 8.0), Align2::RIGHT_TOP, rate, FontId::proportional(12.0), TEXT);
     let legend = if stereo { "dots: left   rings: right" } else { "one dot per voice" };
@@ -411,7 +495,7 @@ fn level_meters(ui: &mut egui::Ui, rect: Rect, meters: &Meters, shared: &Shared,
 /// The three sections of knobs along the bottom.
 fn controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &ChorusParams, shared: &Shared) {
     let gap = 10.0;
-    let cell = (rect.width() - 2.0 * gap) / 12.0;
+    let cell = (rect.width() - 2.0 * gap) / CELLS;
     let mut left = rect.left();
     let mut section = |cells: f32| {
         let r = Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(left + cells * cell, rect.bottom()));
@@ -419,7 +503,7 @@ fn controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &Chorus
         r
     };
     let mod_rect = section(6.0);
-    let delay_rect = section(3.0);
+    let delay_rect = section(4.0);
     let out_rect = section(3.0);
     let knob_area = |r: Rect, i: usize| Rect::from_min_size(Pos2::new(r.left() + cell * i as f32, r.top() + 30.0), Vec2::new(cell, 84.0));
 
@@ -459,7 +543,8 @@ fn controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &Chorus
     knob(ui, setter, &params.delay, "DELAY", "The shortest delay the voices sweep up from, in ms", true, 0.0, knob_area(delay_rect, 0));
     let zero = params.feedback.preview_normalized(0.0);
     knob(ui, setter, &params.feedback, "FEEDBACK", "Feeds the voices back into the delay, through a high-cut. Negative flips the polarity", true, zero, knob_area(delay_rect, 1));
-    knob(ui, setter, &params.low_cut, "LOW CUT", "A high-pass on the chorused sound only, so the low end stays tight and mono", true, 0.0, knob_area(delay_rect, 2));
+    knob(ui, setter, &params.low_cut, "LOW CUT", "A high-pass on the chorused sound only, so the low end stays tight and mono. 12 dB/octave, 24 with BBD", true, 0.0, knob_area(delay_rect, 2));
+    character_buttons(ui, setter, params, Rect::from_min_max(Pos2::new(delay_rect.left() + cell * 3.0 + 4.0, delay_rect.top() + 34.0), Pos2::new(delay_rect.right() - 12.0, delay_rect.top() + 100.0)));
 
     let unity = params.width.preview_normalized(1.0);
     knob(ui, setter, &params.width, "WIDTH", "The chorused sound's stereo width. 0% is mono, 200% twice as wide", stereo, unity, knob_area(out_rect, 0));
@@ -473,13 +558,14 @@ fn controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &Chorus
 fn simple_controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &ChorusParams, shared: &Shared) {
     let gap = 10.0;
     // The same knob spacing as the advanced view, so knobs don't jump when switching.
-    let cell = (rect.width() - 2.0 * gap) / 12.0;
+    let cell = (rect.width() - 2.0 * gap) / CELLS;
     let mod_rect = Rect::from_min_max(rect.min, Pos2::new(rect.left() + 3.0 * cell, rect.bottom()));
     let out_rect = Rect::from_min_max(Pos2::new(mod_rect.right() + gap, rect.top()), Pos2::new(mod_rect.right() + gap + 2.0 * cell, rect.bottom()));
-    let note_rect = Rect::from_min_max(Pos2::new(out_rect.right() + gap, rect.top()), rect.max);
+    let char_rect = Rect::from_min_max(Pos2::new(out_rect.right() + gap, rect.top()), Pos2::new(out_rect.right() + gap + 1.6 * cell, rect.bottom()));
+    let note_rect = Rect::from_min_max(Pos2::new(char_rect.right() + gap, rect.top()), rect.max);
     let knob_area = |r: Rect, i: usize| Rect::from_min_size(Pos2::new(r.left() + cell * i as f32, r.top() + 30.0), Vec2::new(cell, 84.0));
 
-    for (r, title) in [(mod_rect, "MODULATION"), (out_rect, "OUTPUT"), (note_rect, "ADVANCED")] {
+    for (r, title) in [(mod_rect, "MODULATION"), (out_rect, "OUTPUT"), (char_rect, "CHARACTER"), (note_rect, "ADVANCED")] {
         ui.painter().rect_filled(r, 6.0, PANEL);
         ui.painter().text(r.left_top() + Vec2::new(12.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), LABEL);
     }
@@ -495,6 +581,7 @@ fn simple_controls(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: 
     let unity = params.width.preview_normalized(1.0);
     knob(ui, setter, &params.width, "WIDTH", "The chorused sound's stereo width. 0% is mono, 200% twice as wide", stereo, unity, knob_area(out_rect, 0));
     knob(ui, setter, &params.mix, "MIX", "The chorused sound against the dry one. 0% is the dry signal untouched", true, 0.0, knob_area(out_rect, 1));
+    character_buttons(ui, setter, params, Rect::from_min_max(char_rect.min + Vec2::new(12.0, 34.0), Pos2::new(char_rect.right() - 12.0, char_rect.top() + 100.0)));
 
     let area = Rect::from_min_max(note_rect.min + Vec2::new(12.0, 34.0), note_rect.max - Vec2::new(12.0, 12.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -519,6 +606,8 @@ fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &st
     let knob_rect = Rect::from_center_size(Pos2::new(area.center().x, area.top() + size / 2.0), Vec2::splat(size));
     let id = ui.scope_id().with(label);
     let response = ui.interact(knob_rect, id, Sense::click_and_drag()).on_hover_text(hover);
+    // A name and value for assistive technology, once a bridge reads egui's tree (ADR 0019).
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, enabled, format!("{}: {param}", label.to_lowercase())));
 
     if response.double_clicked() {
         set(setter, param, param.default_plain_value());
@@ -540,10 +629,22 @@ fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &st
     if response.drag_stopped() {
         setter.end_set_parameter(param);
     }
+    // With focus (Tab), the arrow keys and Page Up and Down turn the knob (ADR 0019).
+    if response.has_focus() {
+        let step = param_step(key_step(ui), param.step_count());
+        if step != 0.0 {
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, (param.unmodulated_normalized_value() + step).clamp(0.0, 1.0));
+            setter.end_set_parameter(param);
+        }
+    }
 
     let painter = ui.painter();
     let centre = knob_rect.center();
     let radius = size / 2.0 - 3.0;
+    if response.has_focus() {
+        painter.circle_stroke(centre, radius + 5.0, Stroke::new(2.0, TEXT));
+    }
     let (start, sweep) = (0.75 * PI, 1.5 * PI);
     let arc = |from: f32, to: f32| -> Vec<Pos2> {
         (0..=32)
@@ -552,7 +653,7 @@ fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &st
     };
     let value = param.unmodulated_normalized_value();
     let accent = if !enabled {
-        DIM
+        DISABLED
     } else if value < origin {
         NEGATIVE
     } else {
@@ -565,20 +666,65 @@ fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &st
     let angle = start + sweep * value;
     painter.line_segment(
         [centre + Vec2::angled(angle) * (radius - 14.0), centre + Vec2::angled(angle) * (radius - 7.0)],
-        Stroke::new(3.0, if enabled { Color32::WHITE } else { DIM }),
+        Stroke::new(3.0, if enabled { Color32::WHITE } else { DISABLED }),
     );
     painter.text(
         Pos2::new(area.center().x, knob_rect.bottom() + 5.0),
         Align2::CENTER_TOP,
         label,
         FontId::proportional(12.0),
-        if enabled { Color32::from_gray(225) } else { DIM },
+        if enabled { Color32::from_gray(225) } else { DISABLED },
     );
     painter.text(
         Pos2::new(area.center().x, knob_rect.bottom() + 21.0),
         Align2::CENTER_TOP,
         param.to_string(),
         FontId::proportional(12.0),
-        if enabled { LABEL } else { DIM },
+        if enabled { LABEL } else { DISABLED },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accessibility::{contrast, delta_e, linear, simulate, smallest_grey_for};
+
+    fn rgb(c: Color32) -> [u8; 3] {
+        [c.r(), c.g(), c.b()]
+    }
+
+    const PANELS: [Color32; 3] = [BACKGROUND, PANEL, GRAPH];
+
+    #[test]
+    fn text_passes_aa_on_every_panel() {
+        for (name, fg) in [("DIM", DIM), ("LABEL", LABEL), ("TEXT", TEXT), ("ACCENT", ACCENT), ("NEGATIVE", NEGATIVE)] {
+            for bg in PANELS {
+                let ratio = contrast(rgb(fg), rgb(bg));
+                assert!(ratio >= 4.5, "{name} on {bg:?}: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn dim_is_the_smallest_grey_that_passes_aa() {
+        // Any lighter and secondary text starts to look like the labels (ADR 0019).
+        assert_eq!(smallest_grey_for(4.5, &PANELS.map(rgb)), Some(DIM.r()));
+    }
+
+    #[test]
+    fn the_voice_colours_stay_apart_under_colour_vision_deficiency() {
+        // CIE76 difference of at least 10 for every pair, for normal vision and under full
+        // protanopia, deuteranopia and tritanopia. The closest is cyan and green for a
+        // tritanope, at about 10.3.
+        for i in 0..MAX_VOICES {
+            for j in i + 1..MAX_VOICES {
+                let (a, b) = (rgb(VOICE[i]), rgb(VOICE[j]));
+                assert!(delta_e(linear(a), linear(b)) >= 10.0, "voices {i} and {j}");
+                for kind in ["protan", "deutan", "tritan"] {
+                    let d = delta_e(simulate(a, kind), simulate(b, kind));
+                    assert!(d >= 10.0, "voices {i} and {j}, {kind}: {d:.1}");
+                }
+            }
+        }
+    }
 }
