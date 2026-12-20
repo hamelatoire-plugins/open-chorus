@@ -261,6 +261,12 @@ pub fn hz_to_string(v: f32) -> String {
     }
 }
 
+/// "Off" for anything that would print as 20.0 Hz, so the text parses back to the same value
+/// (clap-validator's `param-conversions` round-trips it).
+fn low_cut_to_string(v: f32) -> String {
+    if v < LOW_CUT_OFF_HZ + 0.06 { "Off".to_owned() } else { hz_to_string(v) }
+}
+
 fn string_to_hz(text: &str) -> Option<f32> {
     let t = text.trim().to_lowercase();
     if t == "off" {
@@ -318,7 +324,7 @@ impl Default for ChorusParams {
                 FloatRange::Skewed { min: LOW_CUT_OFF_HZ, max: 1_000.0, factor: FloatRange::skew_factor(-1.5) },
             )
             .with_smoother(SmoothingStyle::Logarithmic(30.0))
-            .with_value_to_string(Arc::new(|v| if v <= LOW_CUT_OFF_HZ + 0.01 { "Off".to_owned() } else { hz_to_string(v) }))
+            .with_value_to_string(Arc::new(low_cut_to_string))
             .with_string_to_value(Arc::new(string_to_hz)),
             width: percent("Width", 1.0, 0.0, 2.0),
             mix: percent("Mix", 0.5, 0.0, 1.0),
@@ -548,6 +554,16 @@ mod tests {
         assert_eq!(string_to_hz("off"), Some(LOW_CUT_OFF_HZ));
         assert_eq!(string_to_hz("2k"), Some(2000.0));
         assert_eq!(string_to_hz("150 Hz"), Some(150.0));
+    }
+
+    #[test]
+    fn low_cut_text_round_trips_near_off() {
+        for i in 0..2000 {
+            let v = LOW_CUT_OFF_HZ + i as f32 * 0.005;
+            let text = low_cut_to_string(v);
+            let back = string_to_hz(&text).unwrap();
+            assert_eq!(low_cut_to_string(back), text, "{v} -> {text} -> {back}");
+        }
     }
 
     #[test]
