@@ -3,15 +3,20 @@ use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+pub mod accessibility;
+pub mod analogue;
 pub mod chorus;
 pub mod delay;
 mod editor;
+#[cfg(test)]
+mod host_tests;
 pub mod lfo;
 pub mod presets;
+pub mod update_check;
 pub mod user_presets;
 
 use chorus::{
-    BlockSettings, Chorus, Mode, SampleSettings, LOW_CUT_OFF_HZ, MAX_CHANNELS, MAX_DELAY_MS, MAX_DEPTH_MS,
+    BlockSettings, Character, Chorus, Mode, SampleSettings, LOW_CUT_OFF_HZ, MAX_CHANNELS, MAX_DELAY_MS, MAX_DEPTH_MS,
     MAX_FEEDBACK, MAX_VOICES, MIN_DELAY_MS,
 };
 use lfo::{Division, Rate};
@@ -86,6 +91,27 @@ impl ModeParam {
             Self::Classic => Mode::Classic,
             Self::Ensemble => Mode::Ensemble,
             Self::Lush => Mode::Lush,
+        }
+    }
+}
+
+/// What carries the voices (ADR 0020). A new parameter, so a session saved before it loads as
+/// Clean, the only sound those versions had.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacterParam {
+    #[id = "clean"]
+    #[name = "Clean"]
+    Clean,
+    #[id = "bbd"]
+    #[name = "Bucket brigade"]
+    BucketBrigade,
+}
+
+impl CharacterParam {
+    pub fn character(self) -> Character {
+        match self {
+            Self::Clean => Character::Clean,
+            Self::BucketBrigade => Character::BucketBrigade,
         }
     }
 }
@@ -185,7 +211,7 @@ pub struct ChorusParams {
     #[persist = "advanced_view"]
     pub advanced_view: Arc<AtomicBool>,
     /// The name of the user preset the editor last loaded or saved, or empty for none. Saved
-    /// with the session, not a parameter (ADR 0016).
+    /// with the session, not a parameter (ADR 0014).
     #[persist = "user-preset"]
     pub user_preset: Arc<RwLock<String>>,
     #[id = "mode"]
@@ -220,6 +246,9 @@ pub struct ChorusParams {
     pub mix: FloatParam,
     #[id = "output"]
     pub output: FloatParam,
+    /// The clean delay line or a bucket brigade (ADR 0020).
+    #[id = "character"]
+    pub character: EnumParam<CharacterParam>,
 }
 
 pub fn hz_to_string(v: f32) -> String {
@@ -297,6 +326,7 @@ impl Default for ChorusParams {
                 .with_smoother(SmoothingStyle::Linear(30.0))
                 .with_step_size(0.1)
                 .with_unit(" dB"),
+            character: EnumParam::new("Character", CharacterParam::Clean),
         }
     }
 }
@@ -337,6 +367,7 @@ impl ChorusParams {
             voices: self.voices.value().clamp(1, MAX_VOICES as i32) as usize,
             rate: self.lfo_rate(),
             spread: self.spread.value() / 360.0,
+            character: self.character.value().character(),
         }
     }
 
@@ -411,7 +442,9 @@ impl Plugin for OpenChorus {
         buffer_config: &BufferConfig,
         context: &mut impl ActivateContext<Self>,
     ) -> bool {
-        // The dry signal is never delayed, so there's no latency to report (ADR 0004).
+        // The dry signal is never delayed, so there's no latency to report (ADR 0004). This is
+        // the only place the latency is set: CLAP 1.2 allows a change only from `activate`, and
+        // no parameter, the character included, changes it (ADR 0017).
         context.set_latency_samples(0);
         self.engine = Some(Chorus::new(buffer_config.sample_rate));
         self.shared.sample_rate.store(buffer_config.sample_rate, Ordering::Relaxed);

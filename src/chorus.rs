@@ -1,7 +1,10 @@
 //! The chorus engine: one delay line per channel read by one to four voices, each at a delay
 //! swept by the LFO, with feedback through a high-cut, a low cut and width on the wet signal,
-//! then the dry/wet mix and output gain (ADRs 0004 to 0006).
+//! then the dry/wet mix and output gain (ADRs 0004 to 0006). The Bucket brigade character
+//! gives each voice a bucket-brigade delay instead, a steeper low cut and offset left and
+//! right centres (ADR 0020).
 
+use crate::analogue::BucketBrigade;
 use crate::delay::{flush, DelayLine, HighPass, OnePoleLowPass};
 use crate::lfo::{shape_value, Lfo, Rate, Shape, Transport};
 
@@ -21,6 +24,32 @@ const ENSEMBLE_HIGH_CUT_HZ: f32 = 8_000.0;
 const VOICE_FADE_MS: f32 = 20.0;
 /// How fast a voice's place in the cycle moves to its new spacing.
 const VOICE_SPACING_MS: f32 = 150.0;
+/// How long a change of character crossfades between the two delays.
+const CHARACTER_FADE_MS: f32 = 30.0;
+/// The Bucket brigade character's left and right centres: the delay times `1 - offset` on the
+/// left and `1 + offset` on the right, as the pedalboard's 12 and 16 ms around 14 (ADR 0020).
+pub const CENTRE_OFFSET: f32 = 1.0 / 7.0;
+
+/// What carries the delayed voices (ADR 0020).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Character {
+    /// The clean delay line with Hermite interpolation (ADR 0003), as every version before.
+    #[default]
+    Clean,
+    /// A bucket-brigade delay per voice, a 24 dB/octave low cut and offset left and right centres.
+    BucketBrigade,
+}
+
+impl Character {
+    /// The base delay of a channel's voices, in ms: offset on the two sides of a stereo signal
+    /// for the bucket brigade, and as set otherwise.
+    pub fn channel_delay_ms(self, delay_ms: f32, channel: usize, channels: usize) -> f32 {
+        match (self, channels) {
+            (Character::BucketBrigade, 2) => delay_ms * if channel == 0 { 1.0 - CENTRE_OFFSET } else { 1.0 + CENTRE_OFFSET },
+            _ => delay_ms,
+        }
+    }
+}
 
 /// The chorus's flavour (ADR 0006).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,11 +111,12 @@ pub struct BlockSettings {
     pub rate: Rate,
     /// How far ahead the right channel's LFO runs of the left's, 0 to 0.5 of a cycle.
     pub spread: f32,
+    pub character: Character,
 }
 
 impl Default for BlockSettings {
     fn default() -> Self {
-        Self { mode: Mode::Classic, voices: 1, rate: Rate::Hz(1.0), spread: 0.0 }
+        Self { mode: Mode::Classic, voices: 1, rate: Rate::Hz(1.0), spread: 0.0, character: Character::Clean }
     }
 }
 
@@ -148,8 +178,20 @@ pub struct Chorus {
     voice_offset: [f32; MAX_VOICES],
     fade_step: f32,
     spacing_coef: f32,
-    /// Set by `reset`: the next block jumps straight to its voice count instead of fading.
+    /// Set by `reset`: the next block jumps straight to its voice count and character instead
+    /// of fading.
     settle: bool,
+    /// Each voice's bucket brigade on each channel (ADR 0020).
+    brigades: [[BucketBrigade; MAX_CHANNELS]; MAX_VOICES],
+    /// Whether each voice's brigades have run without a gap. A brigade that stopped holds old
+    /// sound, so it's primed from the clean line before it runs again.
+    brigade_live: [bool; MAX_VOICES],
+    /// The bucket brigade's second low-cut stage, for its 24 dB/octave slope.
+    low_cut_steep: [HighPass; MAX_CHANNELS],
+    steep_live: bool,
+    /// How far the character has faded to the bucket brigade, 0 to 1.
+    brigade_mix: f32,
+    character_step: f32,
 }
 
 impl Chorus {
@@ -171,6 +213,12 @@ impl Chorus {
             fade_step: 1.0 / (VOICE_FADE_MS * 0.001 * sample_rate),
             spacing_coef: 1.0 - (-1.0 / (VOICE_SPACING_MS * 0.001 * sample_rate)).exp(),
             settle: true,
+            brigades: std::array::from_fn(|_| std::array::from_fn(|_| BucketBrigade::new(sample_rate))),
+            brigade_live: [false; MAX_VOICES],
+            low_cut_steep: [HighPass::default(); MAX_CHANNELS],
+            steep_live: false,
+            brigade_mix: 0.0,
+            character_step: 1.0 / (CHARACTER_FADE_MS * 0.001 * sample_rate),
         }
     }
 
@@ -187,6 +235,14 @@ impl Chorus {
                 self.voice_gain[v] = if v < self.block.voices { 1.0 } else { 0.0 };
                 self.voice_offset[v] = v as f32 / self.block.voices as f32;
             }
+            self.brigade_mix = self.brigade_target();
+        }
+    }
+
+    fn brigade_target(&self) -> f32 {
+        match self.block.character {
+            Character::Clean => 0.0,
+            Character::BucketBrigade => 1.0,
         }
     }
 
@@ -200,7 +256,15 @@ impl Chorus {
             self.feedback_filter[c].reset();
             self.ensemble_filter[c].reset();
             self.low_cut[c].reset();
+            self.low_cut_steep[c].reset();
         }
+        for voice in &mut self.brigades {
+            for brigade in voice {
+                brigade.reset();
+            }
+        }
+        self.brigade_live = [false; MAX_VOICES];
+        self.steep_live = false;
         self.settle = true;
     }
 
@@ -221,6 +285,20 @@ impl Chorus {
         let delay_ms = if s.delay_ms.is_finite() { s.delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS) } else { MIN_DELAY_MS };
         let depth_ms = if s.depth_ms.is_finite() { s.depth_ms.clamp(0.0, MAX_DEPTH_MS) } else { 0.0 };
         let low_cut = s.low_cut_hz > LOW_CUT_OFF_HZ;
+
+        // Fade between the characters. Each delay runs only while it's heard.
+        let target = self.brigade_target();
+        self.brigade_mix = if self.brigade_mix < target {
+            (self.brigade_mix + self.character_step).min(target)
+        } else {
+            (self.brigade_mix - self.character_step).max(target)
+        };
+        let brigade_mix = self.brigade_mix;
+        let (run_clean, run_brigade) = (brigade_mix < 1.0, brigade_mix > 0.0);
+        if !run_brigade {
+            self.brigade_live = [false; MAX_VOICES];
+            self.steep_live = false;
+        }
 
         // Fade voices in and out, and move each towards its spacing.
         let mut total_gain = 0.0;
@@ -249,24 +327,56 @@ impl Chorus {
         for c in 0..channels {
             let x = if input[c].is_finite() { input[c] } else { 0.0 };
             dry[c] = x;
-            self.lines[c].push(flush(x + feedback * self.feedback[c]));
+            let into_delay = flush(x + feedback * self.feedback[c]);
+            // The clean line is always written, so it has the recent past when it fades back in.
+            self.lines[c].push(into_delay);
             let channel_offset = c as f64 * block.spread as f64;
-            let mut sum = 0.0;
+            let brigade_delay_ms = Character::BucketBrigade.channel_delay_ms(delay_ms, c, channels);
+            let (mut clean_sum, mut brigade_sum) = (0.0, 0.0);
             for v in 0..MAX_VOICES {
                 let gain = self.voice_gain[v];
                 if gain == 0.0 {
+                    self.brigade_live[v] = false;
                     continue;
                 }
                 let p = phase + self.voice_offset[v] as f64 + channel_offset;
                 let lfo = shape_value(shape, p);
                 let fast = shimmer.map_or(0.0, |(ratio, _)| shape_value(Shape::Sine, p * ratio + 0.25 * v as f64));
-                let ms = voice_delay_ms(block.mode, v, block.voices, delay_ms, depth_ms, lfo, fast);
-                frame.delay_ms[v][c] = ms;
                 if c == 0 {
                     frame.phase[v] = p.rem_euclid(1.0) as f32;
                 }
-                sum += gain * self.lines[c].read(ms * self.sample_rate / 1000.0);
+                if run_clean {
+                    let ms = voice_delay_ms(block.mode, v, block.voices, delay_ms, depth_ms, lfo, fast);
+                    frame.delay_ms[v][c] = ms;
+                    clean_sum += gain * self.lines[c].read(ms * self.sample_rate / 1000.0);
+                }
+                if run_brigade {
+                    let ms = voice_delay_ms(block.mode, v, block.voices, brigade_delay_ms, depth_ms, lfo, fast);
+                    if brigade_mix >= 0.5 {
+                        frame.delay_ms[v][c] = ms;
+                    }
+                    let brigade = &mut self.brigades[v][c];
+                    if !self.brigade_live[v] {
+                        // Start from what the clean line heard, so it plays from the first sample.
+                        let line = &self.lines[c];
+                        let sr = self.sample_rate;
+                        brigade.prime(ms, |ago_ms| line.read(ago_ms * sr / 1000.0));
+                    }
+                    brigade_sum += gain * brigade.process(into_delay, ms);
+                }
             }
+            if run_brigade && c + 1 == channels {
+                for v in 0..MAX_VOICES {
+                    self.brigade_live[v] = self.voice_gain[v] > 0.0;
+                }
+            }
+            let sum = if !run_brigade {
+                clean_sum
+            } else if !run_clean {
+                brigade_sum
+            } else {
+                clean_sum + brigade_mix * (brigade_sum - clean_sum)
+            };
             self.feedback[c] = self.feedback_filter[c].process(sum / total_gain);
             let mut w = sum * wet_scale;
             if shimmer.is_some() {
@@ -275,9 +385,20 @@ impl Chorus {
             if low_cut {
                 self.low_cut[c].set(s.low_cut_hz, self.sample_rate);
                 w = self.low_cut[c].process(w);
+                if run_brigade {
+                    // A second stage at the same corner: 24 dB/octave, so the lows stay dry
+                    // and mono under the brigade's chorus (ADR 0020).
+                    if !self.steep_live {
+                        self.low_cut_steep[c].reset();
+                    }
+                    self.low_cut_steep[c].set(s.low_cut_hz, self.sample_rate);
+                    let steep = self.low_cut_steep[c].process(w);
+                    w += brigade_mix * (steep - w);
+                }
             }
             wet[c] = w;
         }
+        self.steep_live = run_brigade && low_cut;
         if channels == 2 && s.width != 1.0 {
             let mid = 0.5 * (wet[0] + wet[1]);
             let side = 0.5 * (wet[0] - wet[1]) * s.width.clamp(0.0, 2.0);
@@ -334,14 +455,18 @@ mod tests {
         [Mode::Classic, Mode::Ensemble, Mode::Lush]
     }
 
+    fn modes_and_characters() -> impl Iterator<Item = (Mode, Character)> {
+        modes().into_iter().flat_map(|m| [(m, Character::Clean), (m, Character::BucketBrigade)])
+    }
+
     #[test]
     fn mix_zero_is_bit_transparent() {
         let mut input = noise(20_000, 3);
         input[5] = -0.0;
         input[6] = 1e-40;
         input[7] = 30.0;
-        for mode in modes() {
-            let mut c = chorus(BlockSettings { mode, voices: 4, rate: Rate::Hz(3.0), spread: 0.5 });
+        for (mode, character) in modes_and_characters() {
+            let mut c = chorus(BlockSettings { mode, voices: 4, rate: Rate::Hz(3.0), spread: 0.5, character });
             let s = SampleSettings { depth_ms: 8.0, feedback: 0.6, low_cut_hz: 300.0, width: 2.0, mix: 0.0, ..Default::default() };
             let (l, r) = run(&mut c, &s, &input, None);
             for i in 0..input.len() {
@@ -355,7 +480,7 @@ mod tests {
     fn depth_zero_is_a_pure_delayed_copy() {
         let input = noise(10_000, 9);
         for mode in [Mode::Classic, Mode::Ensemble] {
-            let mut c = chorus(BlockSettings { mode, voices: 1, rate: Rate::Hz(2.0), spread: 0.25 });
+            let mut c = chorus(BlockSettings { mode, voices: 1, rate: Rate::Hz(2.0), spread: 0.25, ..Default::default() });
             // 10 ms at 48 kHz is 480 samples.
             let s = SampleSettings { delay_ms: 10.0, depth_ms: 0.0, ..Default::default() };
             let (l, r) = run(&mut c, &s, &input, None);
@@ -389,7 +514,7 @@ mod tests {
 
     #[test]
     fn the_lfo_sweeps_the_delay_from_the_base_up_by_the_depth() {
-        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 1, rate: Rate::Hz(4.0), spread: 0.0 });
+        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 1, rate: Rate::Hz(4.0), spread: 0.0, ..Default::default() });
         let s = SampleSettings { delay_ms: 5.0, depth_ms: 4.0, ..Default::default() };
         let (mut lo, mut hi) = (f32::MAX, f32::MIN);
         for _ in 0..12_000 {
@@ -402,7 +527,7 @@ mod tests {
 
     #[test]
     fn voices_are_spread_through_the_cycle_and_spread_offsets_the_right() {
-        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 4, rate: Rate::Hz(1.0), spread: 0.5 });
+        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 4, rate: Rate::Hz(1.0), spread: 0.5, ..Default::default() });
         let s = SampleSettings { depth_ms: 4.0, ..Default::default() };
         let f = c.process(&s, &[0.0, 0.0], &mut [0.0; 2]);
         for v in 0..4 {
@@ -424,14 +549,14 @@ mod tests {
 
     #[test]
     fn no_nans_or_denormals_at_extreme_settings() {
-        for mode in modes() {
+        for (mode, character) in modes_and_characters() {
             for &(delay_ms, depth_ms, feedback, low_cut_hz, width) in &[
                 (MIN_DELAY_MS, MAX_DEPTH_MS, MAX_FEEDBACK, 1_000.0, 2.0),
                 (MAX_DELAY_MS, MAX_DEPTH_MS, -MAX_FEEDBACK, LOW_CUT_OFF_HZ, 0.0),
                 (MIN_DELAY_MS, 0.0, MAX_FEEDBACK, 1_000.0, 1.0),
                 (f32::NAN, f32::INFINITY, f32::NAN, 500.0, 1.0),
             ] {
-                let mut c = chorus(BlockSettings { mode, voices: 4, rate: Rate::Hz(10.0), spread: 0.5 });
+                let mut c = chorus(BlockSettings { mode, voices: 4, rate: Rate::Hz(10.0), spread: 0.5, character });
                 let s = SampleSettings { delay_ms, depth_ms, feedback, low_cut_hz, width, mix: 1.0, output_gain: 1.0 };
                 let mut input = noise(24_000, 5);
                 input[100] = f32::NAN;
@@ -444,17 +569,17 @@ mod tests {
                     assert!(*y == 0.0 || y.abs() >= f32::MIN_POSITIVE, "denormal {y:e} in {mode:?}");
                 }
                 // Long after the input stops, it's silent.
-                assert!(l[l.len() - 1000..].iter().all(|y| y.abs() < 1e-6), "{mode:?} {s:?}");
+                assert!(l[l.len() - 1000..].iter().all(|y| y.abs() < 1e-6), "{mode:?} {character:?} {s:?}");
             }
         }
     }
 
     #[test]
     fn stable_at_max_feedback() {
-        for mode in modes() {
+        for (mode, character) in modes_and_characters() {
             for feedback in [MAX_FEEDBACK, -MAX_FEEDBACK] {
                 for voices in [1, 4] {
-                    let mut c = chorus(BlockSettings { mode, voices, rate: Rate::Hz(0.3), spread: 0.25 });
+                    let mut c = chorus(BlockSettings { mode, voices, rate: Rate::Hz(0.3), spread: 0.25, character });
                     let s = SampleSettings { delay_ms: MIN_DELAY_MS, depth_ms: 2.0, feedback, ..Default::default() };
                     // A loud, sustained low tone is the worst case for a feedback loop.
                     let mut input: Vec<f32> = (0..SR as usize * 3).map(|i| (std::f32::consts::TAU * 60.0 * i as f32 / SR).sin()).collect();
@@ -493,7 +618,7 @@ mod tests {
     fn width_zero_makes_the_wet_signal_mono() {
         let left = noise(5_000, 1);
         let right = noise(5_000, 2);
-        let mut c = chorus(BlockSettings { mode: Mode::Lush, voices: 3, rate: Rate::Hz(1.0), spread: 0.5 });
+        let mut c = chorus(BlockSettings { mode: Mode::Lush, voices: 3, rate: Rate::Hz(1.0), spread: 0.5, ..Default::default() });
         let s = SampleSettings { depth_ms: 5.0, width: 0.0, ..Default::default() };
         let (l, r) = run(&mut c, &s, &left, Some(&right));
         assert!(l.iter().zip(&r).all(|(a, b)| (a - b).abs() < 1e-6));
@@ -501,7 +626,7 @@ mod tests {
 
     #[test]
     fn mono_works() {
-        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 2, rate: Rate::Hz(1.0), spread: 0.5 });
+        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 2, rate: Rate::Hz(1.0), spread: 0.5, ..Default::default() });
         let s = SampleSettings { depth_ms: 3.0, mix: 0.5, ..Default::default() };
         let mut out = [0.0];
         for x in noise(2_000, 4) {
@@ -512,14 +637,120 @@ mod tests {
 
     #[test]
     fn changing_the_voice_count_fades_instead_of_clicking() {
-        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 1, rate: Rate::Hz(0.5), spread: 0.0 });
+        let mut c = chorus(BlockSettings { mode: Mode::Classic, voices: 1, rate: Rate::Hz(0.5), spread: 0.0, ..Default::default() });
         let s = SampleSettings { depth_ms: 3.0, ..Default::default() };
         let dc = vec![0.5; 4_800];
         run(&mut c, &s, &dc, None);
-        c.set_block(&BlockSettings { mode: Mode::Classic, voices: 4, rate: Rate::Hz(0.5), spread: 0.0 }, &Transport::default());
+        c.set_block(&BlockSettings { mode: Mode::Classic, voices: 4, rate: Rate::Hz(0.5), spread: 0.0, ..Default::default() }, &Transport::default());
         let (l, _) = run(&mut c, &s, &dc, None);
         let biggest_step = l.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
         assert!(biggest_step < 0.01, "{biggest_step}");
+    }
+
+    /// The wet signal's level at one frequency, as a single DFT bin over the second half.
+    fn level_at(y: &[f32], hz: f32) -> f32 {
+        let half = &y[y.len() / 2..];
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &v) in half.iter().enumerate() {
+            let p = std::f64::consts::TAU * hz as f64 * i as f64 / SR as f64;
+            re += v as f64 * p.cos();
+            im -= v as f64 * p.sin();
+        }
+        (2.0 * (re * re + im * im).sqrt() / half.len() as f64) as f32
+    }
+
+    fn sine(hz: f32, len: usize) -> Vec<f32> {
+        (0..len).map(|i| (std::f32::consts::TAU * hz * i as f32 / SR).sin()).collect()
+    }
+
+    #[test]
+    fn the_brigade_offsets_the_left_and_right_centres() {
+        let mut c = chorus(BlockSettings { character: Character::BucketBrigade, spread: 0.0, ..Default::default() });
+        let s = SampleSettings { delay_ms: 14.0, depth_ms: 0.0, ..Default::default() };
+        let f = c.process(&s, &[0.0, 0.0], &mut [0.0; 2]);
+        assert!((f.delay_ms[0][0] - 12.0).abs() < 1e-4 && (f.delay_ms[0][1] - 16.0).abs() < 1e-4, "{:?}", f.delay_ms[0]);
+        // Mono has one centre, the delay as set.
+        let f = c.process(&s, &[0.0], &mut [0.0]);
+        assert!((f.delay_ms[0][0] - 14.0).abs() < 1e-4);
+        // The clean character keeps both sides on the delay.
+        let mut c = chorus(BlockSettings::default());
+        let f = c.process(&s, &[0.0, 0.0], &mut [0.0; 2]);
+        assert_eq!(f.delay_ms[0], [14.0, 14.0]);
+    }
+
+    #[test]
+    fn the_brigade_delays_each_side_by_its_centre() {
+        // An impulse comes out of the left at 12 ms and the right at 16 ms (576 and 768 samples).
+        let mut c = chorus(BlockSettings { character: Character::BucketBrigade, ..Default::default() });
+        let s = SampleSettings { delay_ms: 14.0, ..Default::default() };
+        let mut input = vec![0.0; 2_000];
+        input[0] = 1.0;
+        let (l, r) = run(&mut c, &s, &input, None);
+        let centre = |y: &[f32]| {
+            let e: f32 = y.iter().map(|v| v * v).sum();
+            y.iter().enumerate().map(|(i, v)| i as f32 * v * v).sum::<f32>() / e
+        };
+        assert!((centre(&l) - 576.0).abs() < 4.0, "{}", centre(&l));
+        assert!((centre(&r) - 768.0).abs() < 4.0, "{}", centre(&r));
+    }
+
+    #[test]
+    fn the_brigade_darkens_the_top() {
+        let wet_at = |character, hz| {
+            let mut c = chorus(BlockSettings { character, ..Default::default() });
+            let s = SampleSettings { delay_ms: 8.0, ..Default::default() };
+            let (l, _) = run(&mut c, &s, &sine(hz, 24_000), None);
+            level_at(&l, hz)
+        };
+        for character in [Character::Clean, Character::BucketBrigade] {
+            assert!((wet_at(character, 500.0) - 1.0).abs() < 0.02, "{character:?}");
+        }
+        assert!((wet_at(Character::Clean, 10_000.0) - 1.0).abs() < 0.02);
+        let drop = 20.0 * wet_at(Character::BucketBrigade, 10_000.0).log10();
+        assert!(drop < -9.0, "{drop:.1} dB at 10 kHz");
+    }
+
+    #[test]
+    fn the_brigade_low_cut_is_steeper() {
+        // Two octaves under a 200 Hz corner: 12 dB/octave gives about -24 dB, 24 dB/octave -48.
+        let wet_at = |character| {
+            let mut c = chorus(BlockSettings { character, ..Default::default() });
+            let s = SampleSettings { delay_ms: 8.0, low_cut_hz: 200.0, ..Default::default() };
+            let (l, _) = run(&mut c, &s, &sine(50.0, 48_000), None);
+            20.0 * level_at(&l, 50.0).log10()
+        };
+        let (clean, brigade) = (wet_at(Character::Clean), wet_at(Character::BucketBrigade));
+        assert!((clean + 24.0).abs() < 2.0, "clean {clean:.1} dB");
+        assert!((brigade + 48.0).abs() < 3.0, "brigade {brigade:.1} dB");
+    }
+
+    #[test]
+    fn changing_the_character_crossfades_without_a_click() {
+        let input = sine(220.0, 24_000);
+        let s = SampleSettings { depth_ms: 3.0, mix: 1.0, ..Default::default() };
+        for (from, to) in [(Character::Clean, Character::BucketBrigade), (Character::BucketBrigade, Character::Clean)] {
+            let mut c = chorus(BlockSettings { voices: 3, character: from, ..Default::default() });
+            run(&mut c, &s, &input, None);
+            c.set_block(&BlockSettings { voices: 3, character: to, ..Default::default() }, &Transport::default());
+            let (l, _) = run(&mut c, &s, &input[..4_800], None);
+            // A 220 Hz sine at this level moves by under 0.04 a sample.
+            let biggest_step = l.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+            assert!(biggest_step < 0.05, "{from:?} to {to:?}: {biggest_step}");
+        }
+    }
+
+    #[test]
+    fn a_voice_coming_back_doesnt_replay_old_sound() {
+        // Voice 2 stops, the input changes, and the voice comes back: it must carry the new
+        // input, not what its brigade held when it stopped.
+        let mut c = chorus(BlockSettings { voices: 2, character: Character::BucketBrigade, ..Default::default() });
+        let s = SampleSettings { delay_ms: 10.0, mix: 1.0, ..Default::default() };
+        run(&mut c, &s, &vec![0.8; 9_600], None);
+        c.set_block(&BlockSettings { voices: 1, character: Character::BucketBrigade, ..Default::default() }, &Transport::default());
+        run(&mut c, &s, &vec![0.0; 9_600], None);
+        c.set_block(&BlockSettings { voices: 2, character: Character::BucketBrigade, ..Default::default() }, &Transport::default());
+        let (l, _) = run(&mut c, &s, &vec![0.0; 4_800], None);
+        assert!(l.iter().all(|y| y.abs() < 1e-3), "{}", l.iter().fold(0.0f32, |m, y| m.max(y.abs())));
     }
 
     #[test]
@@ -528,7 +759,8 @@ mod tests {
         nice_assert_no_alloc::assert_no_alloc(|| {
             for i in 0..20_000 {
                 if i % 512 == 0 {
-                    let block = BlockSettings { mode: Mode::Ensemble, voices: 1 + (i / 512) % 4, rate: Rate::Sync(Division::Half), spread: 0.3 };
+                    let character = if (i / 2048) % 2 == 0 { Character::Clean } else { Character::BucketBrigade };
+                    let block = BlockSettings { mode: Mode::Ensemble, voices: 1 + (i / 512) % 4, rate: Rate::Sync(Division::Half), spread: 0.3, character };
                     c.set_block(&block, &Transport { playing: true, tempo: Some(128.0), pos_beats: Some(i as f64 / 1000.0) });
                 }
                 let s = SampleSettings { depth_ms: 4.0, feedback: 0.4, low_cut_hz: 150.0, width: 1.5, mix: 0.5, ..Default::default() };
